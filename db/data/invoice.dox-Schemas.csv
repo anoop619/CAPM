@@ -1,0 +1,4 @@
+schemaId,schemaName,documentType,description,isDefault
+cf8cc8a9-1eee-42d9-9a3e-507a61baac23,SAP_invoice_schema,invoice,SAP standard invoice schema (header + line items),true
+sap-purchase-order-schema,SAP_purchaseOrder_schema,purchaseOrder,SAP standard purchase order schema,false
+custom-invoice-schema,ZINVOICE_CUSTOM,invoice,Custom cloned invoice schema - replace with your own schemaId,false

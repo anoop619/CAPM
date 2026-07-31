@@ -1,0 +1,42 @@
+{
+  "name": "invoice-dox-app",
+  "version": "1.0.0",
+  "description": "CAP app: upload supplier invoices -> CPI iFlow -> SAP Document AI (DOX) -> S/4HANA",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@sap/cds": "^10.0.0",
+    "express": "^4.19.2",
+    "multer": "^1.4.5-lts.1",
+    "axios": "^1.7.2",
+    "form-data": "^4.0.0",
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "@cap-js/sqlite": "^3.0.0"
+  },
+  "scripts": {
+    "start": "cds-serve",
+    "watch": "cds watch",
+    "deploy": "cds deploy --to sqlite:db.sqlite"
+  },
+  "cds": {
+    "requires": {
+      "db": {
+        "kind": "sqlite",
+        "credentials": {
+          "url": "db.sqlite"
+        }
+      }
+    },
+    "log": {
+      "levels": {
+        "cds": "info"
+      }
+    }
+  },
+  "allowScripts": {
+    "better-sqlite3@11.10.0": true
+  }
+}

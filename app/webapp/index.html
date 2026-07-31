@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Supplier Invoice Scanning – Document AI to S/4HANA</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script id="sap-ui-bootstrap"
+    src="https://sdk.openui5.org/resources/sap-ui-core.js"
+    data-sap-ui-theme="sap_horizon"
+    data-sap-ui-libs="sap.m,sap.ui.layout,sap.ui.core,sap.f,sap.ui.unified"
+    data-sap-ui-compatVersion="edge"
+    data-sap-ui-async="true"></script>
+  <style>
+    html,body,#content { height:100%; margin:0; }
+    .confHigh   { color:#107e3e; font-weight:600; }
+    .confMed    { color:#e76500; font-weight:600; }
+    .confLow    { color:#bb0000; font-weight:600; }
+  </style>
+</head>
+<body class="sapUiBody">
+<div id="content"></div>
+<script>
+sap.ui.getCore().attachInit(function () {
+  "use strict";
+  const JSONModel = sap.ui.model.json.JSONModel;
+  const MessageToast = sap.m.MessageToast;
+  const MessageBox = sap.m.MessageBox;
+
+  const model = new JSONModel({ uploads: [], schemas: [], busy: false, mock: false,
+                                schemaBusy: false, schemaSource: "", schemaWarning: "",
+                                //pendingCount: 0, pendingText: "No files selected",
+                                pendingCount: 0, pendingText: "No files selected",
+                                mode: "", canPoll: false,
+                                stats: { total: 0, done: 0, posted: 0, failed: 0 } });
+  sap.ui.getCore().setModel(model);
+
+  // ---------- helpers ----------
+  const pct = v => (v == null ? "" : (Number(v) * 100).toFixed(1) + "%");
+  const confClass = v => v == null ? "" : (v >= 0.9 ? "confHigh" : v >= 0.75 ? "confMed" : "confLow");
+  const confState = v => v == null ? "None" : (v >= 0.9 ? "Success" : v >= 0.75 ? "Warning" : "Error");
+  const statusState = s => ({ POSTED:"Success", DONE:"Information", PENDING:"Warning",
+                              UPLOADED:"Warning", FAILED:"Error" }[s] || "None");
+
+  async function loadData() {
+    model.setProperty("/busy", true);
+    try {
+      const res = await fetch("/invoice/Uploads?$expand=items,fields&$orderby=createdAt desc");
+      const json = await res.json();
+      const rows = json.value || [];
+      model.setProperty("/uploads", rows);
+      model.setProperty("/stats", {
+        total: rows.length,
+        done: rows.filter(r => r.status === "DONE").length,
+        posted: rows.filter(r => r.status === "POSTED").length,
+        failed: rows.filter(r => r.status === "FAILED").length
+      });
+    } catch (e) { MessageToast.show("Load failed: " + e.message); }
+    finally { model.setProperty("/busy", false); }
+  }
+
+  async function loadSchemas(force) {
+    model.setProperty("/schemaBusy", true);
+    try {
+      const res = await fetch("/api/schemas" + (force ? "?refresh=true" : ""));
+      const json = await res.json();
+      const list = json.schemas || [];
+      model.setProperty("/schemas", list);
+      model.setProperty("/schemaSource", json.source || "");
+      model.setProperty("/schemaWarning", json.warning || "");
+      const sel = sap.ui.getCore().byId("schemaSelect");
+      const keep = sel.getSelectedKey();
+      const def = list.find(s => s.schemaName === keep) || list.find(s => s.isDefault) || list[0];
+      if (def) sel.setSelectedKey(def.schemaName);
+      if (force) MessageToast.show(list.length + " schema(s) loaded from " + (json.source || "DOX"));
+    } catch (e) {
+      MessageToast.show("Could not load schemas: " + e.message);
+    } finally { model.setProperty("/schemaBusy", false); }
+  }
+
+  //fetch("/api/health").then(r => r.json()).then(h => model.setProperty("/mock", !!h.mock)).catch(()=>{});
+  fetch("/api/health").then(r => r.json()).then(h => {
+    model.setProperty("/mock", !!h.mock);
+    model.setProperty("/mode", h.mode || "");
+    model.setProperty("/canPoll", !!h.canPoll);
+  }).catch(()=>{});
+
+  // ---------- upload ----------
+  let selectedFiles = [];      // staged until the user presses "Start upload"
+
+  function stageFiles(fileList) {
+    selectedFiles = Array.from(fileList || []);
+    const n = selectedFiles.length;
+    model.setProperty("/pendingCount", n);
+    model.setProperty("/pendingText", n
+      ? n + " file(s) ready: " + selectedFiles.slice(0, 3).map(f => f.name).join(", ") + (n > 3 ? " …" : "")
+      : "No files selected");
+  }
+
+  function clearStaged() {
+    selectedFiles = [];
+    model.setProperty("/pendingCount", 0);
+    model.setProperty("/pendingText", "No files selected");
+    const fu = sap.ui.getCore().byId("fileUp");
+    if (fu && fu.clear) fu.clear();
+    folderInput.value = "";
+  }
+
+  function doUpload(fileList) {
+    if (!fileList || !fileList.length) { MessageToast.show("Choose at least one file"); return; }
+    const sel = sap.ui.getCore().byId("schemaSelect");
+    const item = (model.getProperty("/schemas") || []).find(s => s.schemaName === sel.getSelectedKey()) || {};
+    const fd = new FormData();
+    Array.from(fileList).forEach(f => fd.append("files", f, f.name));
+    fd.append("schemaName", item.schemaName || "SAP_invoice_schema");
+    if (item.schemaId) fd.append("schemaId", item.schemaId);
+
+    model.setProperty("/busy", true);
+    fetch("/api/upload", { method: "POST", body: fd })
+      .then(r => r.json())
+      /*.then(res => {
+        if (res.error) { MessageBox.error(res.error); return; }
+        MessageToast.show(res.uploaded + " file(s) submitted to the iFlow");
+        return refresh();
+      })*/
+     .then(res => {
+        if (res.error) { MessageBox.error("Upload failed: " + res.error); return; }
+        const failed = (res.results || []).filter(r => r.status === "FAILED");
+        if (failed.length) {
+          MessageBox.error(
+            failed.length + " of " + res.uploaded + " file(s) failed:\n\n" +
+            failed.map(f => "• " + f.fileName + ": " + (f.error || "unknown error")).join("\n"));
+        } else {
+          MessageToast.show(res.uploaded + " file(s) processed");
+        }
+        return refresh();
+      })
+      .catch(e => MessageBox.error("Upload failed: " + e.message))
+      .finally(() => { model.setProperty("/busy", false); clearStaged(); loadData(); });
+  }
+
+  async function refresh() {
+    model.setProperty("/busy", true);
+    try { await fetch("/api/refresh", { method: "POST" }); await loadData(); }
+    catch (e) { MessageToast.show("Refresh failed: " + e.message); }
+    finally { model.setProperty("/busy", false); }
+  }
+
+  async function postToS4(ctx) {
+    const row = ctx.getObject();
+    model.setProperty("/busy", true);
+    try {
+      const res = await fetch(`/invoice/Uploads(${row.ID})/InvoiceService.postToS4`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const j = await res.json();
+      MessageToast.show(j.value || "Posted");
+      await loadData();
+    } catch (e) { MessageBox.error("Posting failed: " + e.message); }
+    finally { model.setProperty("/busy", false); }
+  }
+
+  // ---------- detail dialog: confidence per field ----------
+  function openDetails(ctx) {
+    const row = ctx.getObject();
+    const dm = new JSONModel({
+      row,
+      header: (row.fields || []).filter(f => f.fieldGroup === "header"),
+      lines:  (row.fields || []).filter(f => f.fieldGroup === "lineItem"),
+      items:  row.items || []
+    });
+
+    const fieldTable = new sap.m.Table({
+      inset: false,
+      columns: [
+        new sap.m.Column({ header: new sap.m.Label({ text: "Field" }) }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Extracted value" }) }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Confidence" }), hAlign: "End", width: "9rem" }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "" }), width: "10rem" })
+      ]
+    });
+    fieldTable.bindItems({ path: "/header", template: new sap.m.ColumnListItem({
+      cells: [
+        new sap.m.Text({ text: "{name}" }),
+        new sap.m.Text({ text: "{value}" }),
+        new sap.m.ObjectStatus({ text: { path: "confidence", formatter: pct },
+                                 state: { path: "confidence", formatter: confState } }),
+        new sap.m.ProgressIndicator({
+          percentValue: { path: "confidence", formatter: v => (v == null ? 0 : v * 100) },
+          displayValue: "", showValue: false, height: "0.75rem",
+          state: { path: "confidence", formatter: confState } })
+      ]
+    })});
+
+    const itemTable = new sap.m.Table({
+      columns: [
+        new sap.m.Column({ header: new sap.m.Label({ text: "#" }), width: "3rem" }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Description" }) }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Qty" }), hAlign: "End" }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Unit price" }), hAlign: "End" }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Net" }), hAlign: "End" }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Material" }) }),
+        new sap.m.Column({ header: new sap.m.Label({ text: "Conf." }), hAlign: "End" })
+      ]
+    });
+    itemTable.bindItems({ path: "/items", template: new sap.m.ColumnListItem({
+      cells: [
+        new sap.m.Text({ text: "{itemNo}" }),
+        new sap.m.Text({ text: "{description}" }),
+        new sap.m.Text({ text: "{quantity}" }),
+        new sap.m.Text({ text: "{unitPrice}" }),
+        new sap.m.Text({ text: "{netAmount}" }),
+        new sap.m.Text({ text: "{materialNumber}" }),
+        new sap.m.ObjectStatus({ text: { path: "confidence", formatter: pct },
+                                 state: { path: "confidence", formatter: confState } })
+      ]
+    })});
+
+    const s4Form = new sap.ui.layout.form.SimpleForm({
+      editable: false, layout: "ResponsiveGridLayout", columnsM: 2, columnsL: 2,
+      content: [
+        new sap.m.Label({ text: "SAP Supplier Invoice" }),
+        new sap.m.ObjectStatus({ text: { path: "/row/supplierInvoice", formatter: v => v || "not posted yet" },
+                                 state: { path: "/row/supplierInvoice", formatter: v => v ? "Success" : "None" } }),
+        new sap.m.Label({ text: "Fiscal Year" }),      new sap.m.Text({ text: "{/row/fiscalYear}" }),
+        new sap.m.Label({ text: "Company Code" }),     new sap.m.Text({ text: "{/row/companyCode}" }),
+        new sap.m.Label({ text: "Posting Date" }),     new sap.m.Text({ text: "{/row/postingDate}" }),
+        new sap.m.Label({ text: "Invoicing Party" }),  new sap.m.Text({ text: "{/row/invoicingParty}" }),
+        new sap.m.Label({ text: "Message" }),          new sap.m.Text({ text: "{/row/s4Message}" })
+      ]
+    });
+
+    const doxForm = new sap.ui.layout.form.SimpleForm({
+      editable: false, layout: "ResponsiveGridLayout", columnsM: 2, columnsL: 2,
+      content: [
+        new sap.m.Label({ text: "File" }),          new sap.m.Text({ text: "{/row/fileName}" }),
+        new sap.m.Label({ text: "Schema" }),        new sap.m.Text({ text: "{/row/schemaName}" }),
+        new sap.m.Label({ text: "DOX Job ID" }),    new sap.m.Text({ text: "{/row/doxJobId}" }),
+        new sap.m.Label({ text: "Avg confidence" }),
+        new sap.m.ObjectStatus({ text: { path: "/row/overallConfidence", formatter: pct },
+                                 state: { path: "/row/overallConfidence", formatter: confState } }),
+        new sap.m.Label({ text: "Lowest field" }),
+        new sap.m.ObjectStatus({ text: { path: "/row/minConfidence", formatter: pct },
+                                 state: { path: "/row/minConfidence", formatter: confState } }),
+        new sap.m.Label({ text: "Document AI" }),
+        new sap.m.Link({ text: "Open extraction result (all fields + confidence)",
+                         href: "{/row/doxLink}", target: "_blank",
+                         enabled: { path: "/row/doxLink", formatter: v => !!v } })
+      ]
+    });
+
+    const dlg = new sap.m.Dialog({
+      title: "Extraction details – " + (row.fileName || ""),
+      contentWidth: "60rem", contentHeight: "40rem", resizable: true, draggable: true,
+      content: [ new sap.m.IconTabBar({
+        expandable: false,
+        items: [
+          new sap.m.IconTabFilter({ text: "Overview", icon: "sap-icon://document", content: [ doxForm ] }),
+          new sap.m.IconTabFilter({ text: "Header fields", icon: "sap-icon://list",
+            count: String((row.fields || []).filter(f => f.fieldGroup === "header").length),
+            content: [ fieldTable ] }),
+          new sap.m.IconTabFilter({ text: "Line items", icon: "sap-icon://table-view",
+            count: String((row.items || []).length), content: [ itemTable ] }),
+          new sap.m.IconTabFilter({ text: "S/4HANA result", icon: "sap-icon://sap-logo-shape", content: [ s4Form ] })
+        ]
+      })],
+      beginButton: new sap.m.Button({ text: "Post to S/4", type: "Emphasized",
+        visible: !row.supplierInvoice,
+        press: () => { dlg.close(); postToS4(ctx); } }),
+      endButton: new sap.m.Button({ text: "Close", press: () => dlg.close() }),
+      afterClose: () => dlg.destroy()
+    });
+    dlg.setModel(dm);
+    dlg.open();
+  }
+
+  // ---------- upload panel ----------
+  const schemaSelect = new sap.m.Select("schemaSelect", {
+    width: "24rem",
+    busy: "{/schemaBusy}",
+    items: { path: "/schemas", template: new sap.ui.core.Item({
+      key: "{schemaName}",
+      text: { parts: ["schemaName", "documentType"],
+              formatter: (n, t) => t ? n + " (" + t + ")" : n } }) }
+  });
+
+  const fileUploader = new sap.ui.unified.FileUploader("fileUp", {
+    multiple: true, buttonText: "Select files", placeholder: "PDF / PNG / JPG / TIFF …",
+    fileType: ["pdf","png","jpg","jpeg","tiff","tif"], width: "26rem",
+    change: e => stageFiles(e.getParameter("files"))
+  });
+
+  // native folder picker (webkitdirectory is not exposed by FileUploader)
+  const folderInput = document.createElement("input");
+  folderInput.type = "file"; folderInput.webkitdirectory = true; folderInput.multiple = true;
+  folderInput.style.display = "none";
+  folderInput.addEventListener("change", e => stageFiles(e.target.files));
+  document.body.appendChild(folderInput);
+
+  const uploadPanel = new sap.m.Panel({
+    headerText: "1. Choose schema, then upload invoices",
+    expandable: false,
+    content: [
+      new sap.m.VBox({ renderType: "Bare", items: [
+        new sap.m.HBox({ alignItems: "Center", wrap: "Wrap", items: [
+          new sap.m.Label({ text: "Extraction schema", labelFor: "schemaSelect" })
+            .addStyleClass("sapUiTinyMarginEnd sapUiTinyMarginTop"),
+          schemaSelect.addStyleClass("sapUiTinyMarginEnd sapUiTinyMarginTop"),
+          new sap.m.Button({ icon: "sap-icon://synchronize", tooltip: "Reload schemas from Document AI",
+            press: () => loadSchemas(true) }).addStyleClass("sapUiTinyMarginEnd sapUiTinyMarginTop"),
+          new sap.m.ObjectStatus({
+            text: { path: "/schemaSource", formatter: v => v ? "source: " + v : "" },
+            state: { path: "/schemaSource", formatter: v => v === "fallback-db" ? "Warning" : "None" }
+          }).addStyleClass("sapUiTinyMarginTop")
+        ]}),
+        new sap.m.MessageStrip({ type: "Warning", showIcon: true,
+          visible: { path: "/schemaWarning", formatter: v => !!v },
+          text: { path: "/schemaWarning", formatter: v => "Live schema list unavailable, showing the seeded list. " + v }
+        }).addStyleClass("sapUiTinyMarginTop"),
+        new sap.m.HBox({ alignItems: "Center", wrap: "Wrap", items: [
+          fileUploader.addStyleClass("sapUiTinyMarginEnd sapUiSmallMarginTop"),
+          new sap.m.Button({ text: "Select folder", icon: "sap-icon://open-folder",
+            press: () => folderInput.click() }).addStyleClass("sapUiTinyMarginEnd sapUiSmallMarginTop"),
+          new sap.m.Button({ text: "Refresh results", icon: "sap-icon://refresh",
+            press: refresh }).addStyleClass("sapUiSmallMarginTop")
+        ]}),
+        new sap.m.HBox({ alignItems: "Center", wrap: "Wrap", items: [
+          new sap.m.Button({
+            text: { path: "/pendingCount", formatter: n => n ? "Start upload (" + n + ")" : "Start upload" },
+            type: "Emphasized", icon: "sap-icon://play",
+            enabled: { path: "/pendingCount", formatter: n => n > 0 },
+            press: () => doUpload(selectedFiles)
+          }).addStyleClass("sapUiTinyMarginEnd sapUiSmallMarginTop"),
+          new sap.m.Button({ text: "Clear", icon: "sap-icon://decline",
+            enabled: { path: "/pendingCount", formatter: n => n > 0 },
+            press: clearStaged }).addStyleClass("sapUiTinyMarginEnd sapUiSmallMarginTop"),
+          new sap.m.Text({ text: "{/pendingText}" }).addStyleClass("sapUiSmallMarginTop")
+        ]}),
+        new sap.m.MessageStrip({ type: "Warning", showIcon: true,
+          visible: "{/mock}",
+          text: "MOCK_MODE is on – sample extraction data is returned and no CPI/S4 call is made. Set MOCK_MODE=false in .env to go live."
+        }).addStyleClass("sapUiSmallMarginTop")
+      ]})
+    ]
+  }).addStyleClass("sapUiResponsiveMargin");
+
+  // ---------- results table ----------
+  const table = new sap.m.Table({
+    growing: true, growingThreshold: 25,
+    headerToolbar: new sap.m.OverflowToolbar({ content: [
+      new sap.m.Title({ text: "2. Uploaded documents" }),
+      new sap.m.ToolbarSpacer(),
+      new sap.m.ObjectStatus({ text: { path: "/stats/posted", formatter: v => v + " posted" }, state: "Success" }).addStyleClass("sapUiTinyMarginEnd"),
+      new sap.m.ObjectStatus({ text: { path: "/stats/done",   formatter: v => v + " extracted" }, state: "Information" }).addStyleClass("sapUiTinyMarginEnd"),
+      new sap.m.ObjectStatus({ text: { path: "/stats/failed", formatter: v => v + " failed" }, state: "Error" })
+    ]}),
+    columns: [
+      new sap.m.Column({ header: new sap.m.Label({ text: "File" }), width: "16rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Supplier" }) }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Invoice no." }) }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Date" }), width: "7rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Gross" }), hAlign: "End", width: "8rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "PO" }), width: "8rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Confidence" }), hAlign: "End", width: "8rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Status" }), width: "7rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "S/4 Supplier Invoice" }), width: "11rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Fiscal Yr" }), width: "6rem" }),
+      new sap.m.Column({ header: new sap.m.Label({ text: "Document AI" }), width: "9rem" })
+    ]
+  });
+
+  table.bindItems({ path: "/uploads", template: new sap.m.ColumnListItem({
+    type: "Navigation",
+    press: e => openDetails(e.getSource().getBindingContext()),
+    cells: [
+      new sap.m.ObjectIdentifier({ title: "{fileName}", text: "{schemaName}" }),
+      new sap.m.Text({ text: "{supplierName}" }),
+      new sap.m.Text({ text: "{invoiceNumber}" }),
+      new sap.m.Text({ text: "{documentDate}" }),
+      new sap.m.ObjectNumber({ number: "{grossAmount}", unit: "{currency}" }),
+      new sap.m.Text({ text: "{purchaseOrder}" }),
+      new sap.m.ObjectStatus({ text: { path: "overallConfidence", formatter: pct },
+                               state: { path: "overallConfidence", formatter: confState } }),
+      new sap.m.ObjectStatus({ text: "{status}", state: { path: "status", formatter: statusState } }),
+      new sap.m.ObjectStatus({ text: { path: "supplierInvoice", formatter: v => v || "–" },
+                               state: { path: "supplierInvoice", formatter: v => v ? "Success" : "None" } }),
+      new sap.m.Text({ text: "{fiscalYear}" }),
+      new sap.m.Link({ text: "Open in DOX", target: "_blank", href: "{doxLink}",
+                       enabled: { path: "doxLink", formatter: v => !!v } })
+    ]
+  })});
+
+  const page = new sap.m.Page({
+    title: "Supplier Invoice Scanning – SAP Document AI → S/4HANA",
+    enableScrolling: true,
+    busy: "{/busy}", busyIndicatorDelay: 0,
+    content: [ uploadPanel, new sap.m.Panel({ content: [ table ] }).addStyleClass("sapUiResponsiveMargin") ]
+  });
+
+  new sap.m.App({ pages: [ page ] }).placeAt("content");
+
+  /*loadSchemas().then(loadData);
+  setInterval(() => { if (!model.getProperty("/busy")) refresh(); }, 20000);*/
+  loadSchemas().then(loadData);
+
+  // Poll only while documents are still being processed - and never in single-call mode,
+  // where the result is already stored by the time the upload returns.
+  setInterval(() => {
+    if (model.getProperty("/busy")) return;
+    if (!model.getProperty("/canPoll")) return;
+    const inFlight = (model.getProperty("/uploads") || [])
+      .some(r => r.status === "UPLOADED" || r.status === "PENDING");
+    if (inFlight) refresh();
+  }, 20000);
+});
+</script>
+</body>
+</html>
